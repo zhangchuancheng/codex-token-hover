@@ -15,6 +15,7 @@ namespace CodexUsageOverlay
         internal int Files, Changed, Compressed, Errors;
         internal DateTime Date;
         internal bool Estimated;
+        internal double OutputRate;
         internal readonly Dictionary<string, long> UtcDays = new Dictionary<string, long>();
 
         internal Totals WithTotal(long count, bool estimated)
@@ -30,6 +31,11 @@ namespace CodexUsageOverlay
             return (Errors > 0 || !today && Estimated ? "≈ " : "") +
                 (today ? Today : All).ToString("N0", CultureInfo.InvariantCulture);
         }
+
+        internal string RateCaption()
+        {
+            return (OutputRate > 0 ? OutputRate.ToString("0.0", CultureInfo.InvariantCulture) : "—") + " tok/s";
+        }
     }
 
     // Cache numeric counters and file checks only. No raw JSON, prompts, titles or per-turn history.
@@ -37,11 +43,13 @@ namespace CodexUsageOverlay
     {
         public long Length, Modified, Offset, Tail, Last, Total, Day, Daily, Pending, LastReceipt;
         public Dictionary<string, long> UtcDays = new Dictionary<string, long>();
+        public OutputSpeed Speed = new OutputSpeed();
         public bool Packed;
         internal Counter Copy()
         {
             var copy = (Counter)MemberwiseClone();
             copy.UtcDays = new Dictionary<string, long>(UtcDays);
+            copy.Speed = Speed.Copy();
             return copy;
         }
 
@@ -60,15 +68,16 @@ namespace CodexUsageOverlay
 
         // A receipt is available before the ordinary token_count snapshot. Compaction
         // has its own receipt but never advances the ordinary cumulative counter.
-        internal void Receipt(DateTimeOffset stamp, long amount, long? threadTotal)
+        internal void Receipt(DateTimeOffset stamp, long amount, long? threadTotal, long? output)
         {
             if (amount <= 0 || threadTotal > 0 && threadTotal == LastReceipt) return;
             LastReceipt = threadTotal ?? 0;
             Record(stamp, amount);
             Pending = checked(Pending + amount);
+            Speed.Sample(stamp.ToUnixTimeMilliseconds(), output);
         }
 
-        internal void Add(DateTimeOffset stamp, long cumulative, long? last)
+        internal void Add(DateTimeOffset stamp, long cumulative, long? last, long? output)
         {
             // A fork or a rotated log can start with a balance inherited from another file.
             // Identical snapshots get emitted repeatedly, occasionally after midnight.
@@ -78,6 +87,8 @@ namespace CodexUsageOverlay
                 : cumulative - Last;
             Last = cumulative;
             Record(stamp, added - Pending);
+            // A matching snapshot closes the tool wait, without sampling the receipt again.
+            Speed.Sample(stamp.ToUnixTimeMilliseconds(), Pending == 0 ? output : null);
             Pending = 0;
         }
     }
@@ -89,12 +100,17 @@ namespace CodexUsageOverlay
         private readonly byte[] tail = new byte[128];
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
         private static readonly Regex Envelope = new Regex(
-            @"^\uFEFF?\s*\{\s*""timestamp""\s*:\s*""[^""]+""\s*,\s*(?:""ordinal""\s*:\s*\d+\s*,\s*)?" +
-            @"""type""\s*:\s*(?:""(token_usage_record|compacted)""\s*,|""event_msg""\s*,\s*""payload""\s*:\s*\{\s*""type""\s*:\s*""(token_count)""\s*[,}])",
+            @"^\uFEFF?\s*\{\s*""timestamp""\s*:\s*""(?<stamp>[^""]+)""\s*,\s*(?:""ordinal""\s*:\s*\d+\s*,\s*)?" +
+            @"""type""\s*:\s*(?:""(?<kind>token_usage_record|compacted)""\s*,|""event_msg""\s*,\s*""payload""\s*:\s*\{\s*" +
+            @"""type""\s*:\s*""(?<kind>token_count|task_started|task_complete|turn_aborted|item_completed)""\s*[,}])",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex OutputItem = new Regex(
+            @"""item""\s*:\s*\{\s*""type""\s*:\s*""(?:Reasoning|AgentMessage)""", RegexOptions.CultureInvariant);
+        private static readonly Regex Timing = new Regex(
+            @"""started_at_ms""\s*:\s*(\d+)\s*,\s*""completed_at_ms""\s*:\s*\d+\s*\}\s*\}\s*$", RegexOptions.CultureInvariant);
         private static readonly Regex ThreadId = new Regex(
             @"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        private string owner, kind;
+        private string owner, kind, timestamp;
         private int used;
         private bool skip;
         private long position;
@@ -160,7 +176,7 @@ namespace CodexUsageOverlay
             {
                 int end = Array.IndexOf(buffer, (byte)'\n', start, count - start);
                 int stop = end < 0 ? count : end;
-                // Keep just the envelope unless it is a token counter.
+                // Only counters need a full payload. Output items carry timing at the end.
                 int part = start;
                 while (!skip && part < stop && used < prefix.Length)
                 {
@@ -169,11 +185,17 @@ namespace CodexUsageOverlay
                     Buffer.BlockCopy(buffer, part, prefix, used, take);
                     used += take;
                     part += take;
-                    if (used == 256) skip = !IsCounter() || kind == "compacted";
+                    if (used == 256) skip = !Identify() || kind != "token_usage_record" && kind != "token_count";
+                }
+                if (kind == "item_completed" && part < stop)
+                {
+                    // Keep a bounded suffix even for a message spanning multiple buffers.
+                    int take = Math.Min(128, stop - part);
+                    Buffer.BlockCopy(prefix, used - 128 + take, prefix, used - 128, 128 - take);
+                    Buffer.BlockCopy(buffer, stop - take, prefix, used - take, take);
                 }
                 if (end < 0) break;
-                if (!skip) ParseEvent();
-                else if (kind == "compacted") current.Pending = 0;
+                ParseEvent();
                 skip = false;
                 kind = null;
                 used = 0;
@@ -183,19 +205,23 @@ namespace CodexUsageOverlay
             position += count;
         }
 
-        private bool IsCounter()
+        private bool Identify()
         {
             if (kind != null) return true;
-            if (used < 50) return false;
+            if (skip || used < 50) return false;
             // Avoid decoding the text of unrelated events.
             int limit = Math.Min(used, 256);
             for (int i = 0; i <= limit - 11; ++i)
-                if (prefix[i] == '"' && ((prefix[i+1] == 't' && prefix[i+2] == 'o' && prefix[i+6] == '_') ||
+                if (prefix[i] == '"' && ((prefix[i+1] == 't' && (prefix[i+6] == '_' || prefix[i+5] == '_')) ||
+                    (prefix[i+1] == 'i' && prefix[i+5] == '_') ||
                     (prefix[i+1] == 'c' && prefix[i+2] == 'o' && prefix[i+10] == '"')))
                 {
-                    var match = Envelope.Match(Encoding.UTF8.GetString(prefix, 0, limit));
+                    string header = Encoding.UTF8.GetString(prefix, 0, limit);
+                    var match = Envelope.Match(header);
                     if (!match.Success) return false;
-                    kind = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
+                    if (match.Groups["kind"].Value == "item_completed" && !OutputItem.IsMatch(header)) return false;
+                    kind = match.Groups["kind"].Value;
+                    timestamp = match.Groups["stamp"].Value;
                     return true;
                 }
             return false;
@@ -203,34 +229,47 @@ namespace CodexUsageOverlay
 
         private void ParseEvent()
         {
-            if (!IsCounter()) return;
+            if (!Identify()) return;
             if (kind == "compacted") { current.Pending = 0; return; }
+            DateTimeOffset stamp;
+            if (!DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out stamp)) return;
+            switch (kind)
+            {
+                case "task_started": current.Speed.Begin(stamp.ToUnixTimeMilliseconds()); return;
+                case "turn_aborted": current.Speed.Finish(false); return;
+                case "task_complete": current.Speed.Finish(true); return;
+                case "item_completed":
+                    int size = Math.Min(used, 128);
+                    var timing = Timing.Match(Encoding.UTF8.GetString(prefix, used - size, size));
+                    long start;
+                    if (long.TryParse(timing.Groups[1].Value, out start) && start <= stamp.ToUnixTimeMilliseconds())
+                        current.Speed.Item(start);
+                    return;
+            }
             string text = Encoding.UTF8.GetString(prefix, 0, used).TrimStart('\uFEFF');
             Dictionary<string, object> item;
             try { item = json.DeserializeObject(text) as Dictionary<string, object>; }
             catch (ArgumentException) { return; }
             catch (InvalidOperationException) { return; }
             var payload = Map(item, "payload");
-            DateTimeOffset stamp;
-            if (!DateTimeOffset.TryParse(Field(item, "timestamp") as string, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out stamp)) return;
             if (kind == "token_usage_record")
             {
                 string thread = Field(payload, "thread_id") as string;
                 if (!String.IsNullOrEmpty(thread) && owner.Length != 0 &&
                     !String.Equals(thread, owner, StringComparison.OrdinalIgnoreCase)) return;
-                current.Receipt(stamp, Value(Map(payload, "usage")) ?? 0, Value(Map(payload, "thread_token_usage")));
+                var usage = Map(payload, "usage");
+                current.Receipt(stamp, Value(usage) ?? 0, Value(Map(payload, "thread_token_usage")), Value(usage, "output_tokens"));
                 return;
             }
             var info = Map(payload, "info");
             long? total = Value(Map(info, "total_token_usage"));
-            long? last = Value(Map(info, "last_token_usage"));
-            if (total.HasValue) current.Add(stamp, total.Value, last);
+            var last = Map(info, "last_token_usage");
+            if (total.HasValue) current.Add(stamp, total.Value, Value(last), Value(last, "output_tokens"));
         }
 
-        private static long? Value(Dictionary<string, object> map)
+        private static long? Value(Dictionary<string, object> map, string key = "total_tokens")
         {
-            object v = Field(map, "total_tokens");
+            object v = Field(map, key);
             if (v is int && (int)v >= 0) return (int)v;
             if (v is long && (long)v >= 0) return (long)v;
             return null;
@@ -269,7 +308,7 @@ namespace CodexUsageOverlay
         {
             root = Path.GetFullPath(home);
             string zone = TimeZoneInfo.Local.BaseUtcOffset.Ticks.ToString(CultureInfo.InvariantCulture);
-            cachePath = Path.Combine(local, "totals-v2-" + zone + ".json");
+            cachePath = Path.Combine(local, "totals-v3-" + zone + ".json");
             try
             {
                 if (File.Exists(cachePath))
@@ -304,6 +343,7 @@ namespace CodexUsageOverlay
             }
             if (files.Count == 0 && cache.Count > 0) throw new IOException("未找到本地日志。");
             var updated = new Dictionary<string, Counter>();
+            long newestOutput = 0;
             foreach (var pair in files)
             {
                 FileInfo file = pair.Value;
@@ -326,6 +366,11 @@ namespace CodexUsageOverlay
                 updated[pair.Key] = c;
                 totals.All = checked(totals.All + c.Total);
                 if (c.Day == now.Date.Ticks) totals.Today = checked(totals.Today + c.Daily);
+                if (c.Speed.Updated > newestOutput)
+                {
+                    newestOutput = c.Speed.Updated;
+                    totals.OutputRate = c.Speed.Rate;
+                }
                 foreach (var entry in c.UtcDays)
                 {
                     long prior;

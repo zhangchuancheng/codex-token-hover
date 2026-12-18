@@ -12,8 +12,10 @@ namespace CodexUsageOverlay
     internal static class Card
     {
         internal const int Margin = 6;
-        private const int Width = 174, Height = 54;
+        private const int Width = 174, Height = 74;
         private const float TextSize = 13f;
+        private static readonly string[] Labels = { "今日", "累计", "速率" };
+        private static readonly Color Background = Color.FromArgb(43, 42, 40);
 
         // Let a long counter widen the card instead of shrinking a single row.
         private static int BodyWidth(Totals value)
@@ -52,6 +54,17 @@ namespace CodexUsageOverlay
             return p;
         }
 
+        // GDI+ aligns character advances. The visible edges of k and s can differ by a pixel.
+        private static int UnitEdge(Bitmap image, RectangleF cell, int dpi)
+        {
+            float scale = dpi / 96f;
+            int top = (int)(cell.Top * scale), bottom = (int)(cell.Bottom * scale);
+            for (int x = (int)((cell.Right + 2) * scale); x >= (cell.Right - 6) * scale; x--)
+                for (int y = top; y < bottom; y++)
+                    if (image.GetPixel(x, y).R >= 115) return x;
+            return -1;
+        }
+
         internal static Bitmap Draw(Totals value, int dpi, bool failed)
         {
             int width = BodyWidth(value);
@@ -74,7 +87,7 @@ namespace CodexUsageOverlay
                         g.FillPath(shadow, path);
                 }
                 using (var path = Rounded(body, 11))
-                using (var fill = new SolidBrush(Color.FromArgb(43, 42, 40)))
+                using (var fill = new SolidBrush(Background))
                 using (var edge = new Pen(Color.FromArgb(64, 62, 59), .67f))
                 {
                     g.FillPath(fill, path);
@@ -96,15 +109,26 @@ namespace CodexUsageOverlay
                     }
                     else
                     {
-                        for (int i = 0; i < 2; i++)
+                        int right = -1;
+                        for (int i = 0; i < Labels.Length; i++)
                         {
                             float y = Margin + 6.1f + 20 * i;
                             align.Alignment = StringAlignment.Near;
-                            g.DrawString(i == 0 ? "今日" : "累计", label, ink,
+                            g.DrawString(Labels[i], label, ink,
                                 new RectangleF(Margin + 12, y + .3f, 32, 20), align);
                             align.Alignment = StringAlignment.Far;
-                            g.DrawString(value.Caption(i == 0) + " tok", font, ink,
-                                new RectangleF(Margin + 42, y, width - 54, 20), align);
+                            string text = i == 2 ? value.RateCaption() : value.Caption(i == 0) + " tok";
+                            var cell = new RectangleF(Margin + 42, y, width - 54, 20);
+                            g.DrawString(text, font, ink, cell, align);
+                            int end = UnitEdge(bmp, cell, dpi);
+                            if (i == 0) right = end;
+                            if (end >= 0 && right >= 0 && end != right)
+                            {
+                                using (var erase = new SolidBrush(Background))
+                                    g.FillRectangle(erase, cell.X - 2, cell.Y, cell.Width + 4, cell.Height);
+                                cell.X += (right - end) * 96f / dpi;
+                                g.DrawString(text, font, ink, cell, align);
+                            }
                         }
                     }
                 }

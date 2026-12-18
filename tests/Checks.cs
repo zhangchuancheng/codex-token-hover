@@ -23,12 +23,12 @@ namespace CodexUsageOverlay
             passed++;
         }
 
-        private static string Row(DateTime time, long total, long last)
+        private static string Row(DateTime time, long total, long last, long output = 0)
         {
             return "{\"timestamp\":\"" + time.ToUniversalTime().ToString("o") +
                 "\",\"ordinal\":10,\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":" +
                 "{\"total_token_usage\":{\"total_tokens\":" + total + "},\"last_token_usage\":{\"total_tokens\":" +
-                last + "}},\"rate_limits\":null}}\n";
+                last + ",\"output_tokens\":" + output + "}},\"rate_limits\":null}}\n";
         }
 
         // MIT upstream tests/Checks.cs. A raw Zstandard block requires no external compressor.
@@ -92,11 +92,13 @@ namespace CodexUsageOverlay
             Assert(index.Refresh(now).Errors == 1, "compressed read failure is visible");
         }
 
-        private static string Receipt(DateTime time, string owner, long amount, long balance)
+        private static string Receipt(DateTime time, string owner, long amount, long balance, long output = 0)
         {
             return "{\"timestamp\":\"" + time.ToUniversalTime().ToString("o") +
                 "\",\"ordinal\":34,\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"" + owner +
-                "\",\"usage\":{\"total_tokens\":" + amount + "},\"thread_token_usage\":{\"total_tokens\":" +
+                "\",\"usage\":{\"total_tokens\":" + amount + ",\"output_tokens\":" + output +
+                ",\"reasoning_output_tokens\":" + output / 2 + ",\"input_tokens\":" + (amount - output) +
+                "},\"thread_token_usage\":{\"total_tokens\":" +
                 balance + "}}}\n";
         }
 
@@ -125,6 +127,77 @@ namespace CodexUsageOverlay
             Assert(t.All == 195 && t.Today == 95 && t.Errors == 0,
                 "independent compaction, unchanged snapshot, next receipt and legacy delta");
             Assert(scan.Refresh(day.AddDays(1)).Today == 0, "local date rollover with UTC history intact");
+        }
+
+        private static string Event(DateTime time, string kind, string extra = "")
+        {
+            return "{\"timestamp\":\"" + time.ToUniversalTime().ToString("o") +
+                "\",\"ordinal\":14,\"type\":\"event_msg\",\"payload\":{\"type\":\"" + kind + "\"" + extra + "}}\n";
+        }
+
+        private static string Item(DateTime start, DateTime end, string type, int size = 0)
+        {
+            return Event(end, "item_completed", ",\"item\":{\"type\":\"" + type + "\",\"text\":\"" +
+                new string('x', size) + "\"},\"started_at_ms\":" + new DateTimeOffset(start).ToUnixTimeMilliseconds() +
+                ",\"completed_at_ms\":" + new DateTimeOffset(end).ToUnixTimeMilliseconds());
+        }
+
+        private static void Speed()
+        {
+            string home = Path.Combine(Fixture, "speed");
+            string dir = Directory.CreateDirectory(Path.Combine(home, "sessions")).FullName;
+            string cache = Path.Combine(home, "cache");
+            string id = Guid.NewGuid().ToString();
+            string file = Path.Combine(dir, "rollout-test-" + id + ".jsonl");
+            var t = new DateTime(2026, 12, 17, 23, 59, 50, DateTimeKind.Local);
+            var scan = new SessionIndex(home, cache);
+            File.WriteAllText(file, Event(t, "task_started") +
+                Item(t, t.AddSeconds(1), "CommandExecution") +
+                Item(t.AddSeconds(2), t.AddSeconds(3), "Reasoning", 280000) +
+                Item(t.AddSeconds(3), t.AddSeconds(4), "AgentMessage"));
+            Assert(scan.Refresh(t).RateCaption() == "— tok/s", "no speed without an output sample");
+
+            string first = Receipt(t.AddSeconds(4), id, 5000, 5000, 100);
+            File.AppendAllText(file, first + first + Receipt(t.AddSeconds(5), Guid.NewGuid().ToString(), 900, 900, 800));
+            var live = new SessionIndex(home, cache);
+            var value = live.Refresh(t);
+            Assert(value.RateCaption() == "50.0 tok/s" && value.All == 5000,
+                "first output start, huge item, cached timing, no input, reasoning counted once");
+            File.AppendAllText(file, Row(t.AddSeconds(20), 5000, 5000, 100) +
+                Row(t.AddSeconds(21), 5000, 5000, 100) + Receipt(t.AddSeconds(23), id, 4000, 9000, 60));
+            value = live.Refresh(t.AddSeconds(23));
+            Assert(value.OutputRate == 32 && value.Today == 4000 && value.All == 9000,
+                "weighted rate over midnight, matching snapshot ends wait, duplicate snapshot ignored");
+            File.AppendAllText(file, Row(t.AddSeconds(23), 9000, 4000, 60) +
+                Receipt(t.AddSeconds(24), id, 2000, 11000, 30) +
+                Row(t.AddSeconds(24), 11000, 2000, 30) +
+                Receipt(t.AddSeconds(25), id, 2000, 13000, 90) +
+                Row(t.AddSeconds(25), 13000, 2000, 90));
+            value = live.Refresh(t.AddSeconds(25));
+            Assert(value.OutputRate == 36 && value.All == 13000, "active rate uses just the last three intervals");
+            Assert(value.WithTotal(1000000, true).OutputRate == 36, "account total preserves local speed");
+            string end = Event(t.AddSeconds(26), "task_complete", ",\"last_agent_message\":\"PRIVATE_SPEED_MARKER" +
+                new string('x', 75000) + "\"");
+            File.AppendAllText(file, end.TrimEnd('\n'));
+            Assert(live.Refresh(t).OutputRate == 36, "unfinished event at end of log");
+            File.AppendAllText(file, "\n");
+            Assert(live.Refresh(t).RateCaption() == "40.0 tok/s", "completed turn freezes full weighted average");
+            Assert(!File.ReadAllText(Directory.GetFiles(cache)[0]).Contains("PRIVATE_SPEED_MARKER"), "no message in cache");
+            live = new SessionIndex(home, cache);
+            Assert(live.Refresh(t.AddDays(1)).OutputRate == 40, "speed survives idle time and restart");
+            File.AppendAllText(file, Event(t.AddSeconds(50), "task_started") +
+                Row(t.AddSeconds(50), 14000, 1000, 50) + Row(t.AddSeconds(51), 15000, 1000, 0));
+            Assert(live.Refresh(t).OutputRate == 40, "ignore zero duration and input-only work");
+            File.AppendAllText(file, Row(t.AddSeconds(52), 16000, 1000, 20));
+            Assert(live.Refresh(t).OutputRate == 20, "legacy snapshot and new turn reset");
+            File.AppendAllText(file, Event(t.AddSeconds(53), "turn_aborted"));
+            Assert(live.Refresh(t).OutputRate == 40, "aborted turn restores completed rate");
+            string other = Path.Combine(dir, "rollout-test-" + Guid.NewGuid() + ".jsonl.zst");
+            ZstdFixture(other, Event(t.AddSeconds(50), "task_started") +
+                Row(t.AddSeconds(55), 7000, 7000, 243) + Event(t.AddSeconds(55), "task_complete"));
+            value = live.Refresh(t.AddSeconds(55));
+            Assert(value.RateCaption() == "48.6 tok/s" && value.All == 23000,
+                "latest output across sessions, no addition of parallel speeds");
         }
 
         private static AccountUsage.Bucket Bucket(string date, long tokens)
@@ -326,28 +399,30 @@ namespace CodexUsageOverlay
         {
             int start = CodexWindow.Scale(left, dpi), end = CodexWindow.Scale(right, dpi);
             int first = CodexWindow.Scale(13 + 20 * row, dpi), last = CodexWindow.Scale(33 + 20 * row, dpi);
-            int top = last, bottom = first;
+            int top = last, bottom = first, edge = start;
             for (int y = first; y < last; y++)
                 for (int x = start; x < end; x++)
                     if (image.GetPixel(x, y).R >= 115)
                     {
                         top = Math.Min(top, y);
                         bottom = Math.Max(bottom, y + 1);
+                        edge = Math.Max(edge, x + 1);
                     }
             if (bottom <= top) throw new Exception("Missing visible text at " + dpi + " dpi");
-            return Rectangle.FromLTRB(start, top, end, bottom);
+            return Rectangle.FromLTRB(start, top, edge, bottom);
         }
 
         private static void Typography(int dpi)
         {
             // Keep commas out of the digit measurement. Their tails extend below the baseline.
-            using (var bmp = Card.Draw(new Totals { Today = 999, All = 999 }, dpi, false))
+            using (var bmp = Card.Draw(new Totals { Today = 999, All = 999, OutputRate = 99.9 }, dpi, false))
             {
-                for (int row = 0; row < 2; row++)
+                for (int row = 0; row < 3; row++)
                 {
                     Rectangle label = Ink(bmp, dpi, row, 16, 48);
-                    Rectangle digits = Ink(bmp, dpi, row, 111, 145);
-                    Rectangle unit = Ink(bmp, dpi, row, 145, 171);
+                    Rectangle digits = row == 2 ? Ink(bmp, dpi, row, 103, 133) : Ink(bmp, dpi, row, 111, 145);
+                    // Compare "tok" with "tok" without the slash's descender.
+                    Rectangle unit = row == 2 ? Ink(bmp, dpi, row, 133, 156) : Ink(bmp, dpi, row, 145, 171);
                     double middle = (label.Top + label.Bottom) / 2d;
                     Assert(Math.Abs((digits.Top + digits.Bottom) / 2d - middle) <= 1 &&
                            Math.Abs((unit.Top + unit.Bottom) / 2d - middle) <= 1,
@@ -365,6 +440,20 @@ namespace CodexUsageOverlay
 
         private static void Layout(Totals totals)
         {
+            foreach (int dpi in new [] {96, 108, 120, 128, 132, 144, 152, 168, 180, 192, 216, 240, 288})
+            foreach (bool estimate in new [] { false, true })
+            foreach (double speed in new [] { 0, 48.6, 102.3 })
+            {
+                var example = new Totals { Today = 123456789, All = 6789012345, Estimated = estimate, OutputRate = speed };
+                using (var bmp = Card.Draw(example, dpi, false))
+                {
+                    int end = (int)Math.Round(bmp.Width * 96d / dpi) - 15;
+                    int right = Ink(bmp, dpi, 0, end - 9, end).Right;
+                    Assert(right == Ink(bmp, dpi, 1, end - 9, end).Right &&
+                           right == Ink(bmp, dpi, 2, end - 9, end).Right,
+                           "visible k/k/s edges agree at " + dpi + " dpi");
+                }
+            }
             foreach (int dpi in new [] {96, 120, 144, 192})
             {
                 Typography(dpi);
@@ -518,9 +607,10 @@ namespace CodexUsageOverlay
             {
                 Logs();
                 Receipts();
+                Speed();
                 Reconciliation();
                 DelayedAccount();
-                Totals render = new Totals { All = 5999888777, Today = 7412982 };
+                Totals render = new Totals { All = 5999888777, Today = 7412982, OutputRate = 48.6 };
                 if (Array.IndexOf(args, "--live-data") >= 0)
                 {
                     var dir = Path.Combine(Fixture,"verify");
@@ -530,6 +620,7 @@ namespace CodexUsageOverlay
                     Console.WriteLine("Read {0} files ({1} compressed), errors={2}, all={3}, today={4}, past={5}, time={6} ms",
                         render.Files, render.Compressed, render.Errors, render.All, render.Today, render.All-render.Today, sw.ElapsedMilliseconds);
                     Assert(render.Files > 0 && render.Errors == 0 && render.All >= render.Today && render.All > 0, "local cold scan");
+                    Console.WriteLine("Latest local output: {0}", render.RateCaption());
                     var warm = new SessionIndex(SessionIndex.DefaultHome(), dir).Refresh(DateTime.Now);
                     Assert(warm.Errors == 0 && warm.All-warm.Today == render.All-render.Today, "warm and cold historical sums");
                 }
