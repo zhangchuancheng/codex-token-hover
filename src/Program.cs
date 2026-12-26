@@ -61,8 +61,31 @@ namespace CodexUsageOverlay
 
     internal static class Desktop
     {
-        internal static Process Running()
+        internal delegate Process Probe(out bool running);
+        private static readonly int Session;
+
+        static Desktop()
         {
+            using (var self = Process.GetCurrentProcess()) Session = self.SessionId;
+        }
+
+        // The bundled CLI has the same package identity and can outlive the desktop.
+        internal static bool IsDesktopPath(string path)
+        {
+            return !String.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "resources",
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The app can start in the tray long before Windows exposes a main window.
+        // A background process keeps the search alive, but only a window owner can host the card.
+        internal static Process Running(out bool running)
+        {
+            return FindWindow(p => p.MainWindowHandle, out running);
+        }
+
+        internal static Process FindWindow(Func<Process, IntPtr> getWindow, out bool running)
+        {
+            running = false;
             foreach (string name in new [] { "ChatGPT", "Codex", "ChatGPT-Desktop" })
             {
                 Process found = null;
@@ -70,8 +93,10 @@ namespace CodexUsageOverlay
                 {
                     try
                     {
-                        if (found == null && p.MainWindowHandle != IntPtr.Zero &&
-                            CodexWindow.IsCodex(p.MainWindowHandle)) found = p;
+                        if (found != null || p.SessionId != Session || !CodexWindow.IsPackage((uint)p.Id)) continue;
+                        if (name == "Codex" && !IsDesktopPath(p.MainModule.FileName)) continue;
+                        running = true;
+                        if (CodexWindow.IsCodex(getWindow(p))) found = p;
                     }
                     catch (InvalidOperationException) { }
                     catch (System.ComponentModel.Win32Exception) { }
@@ -80,6 +105,17 @@ namespace CodexUsageOverlay
                 if (found != null) return found;
             }
             return null;
+        }
+
+        internal static Process WaitForWindow(Probe probe, Action<int> pause)
+        {
+            while (true)
+            {
+                bool running;
+                Process desktop = probe(out running);
+                if (desktop != null || !running) return desktop;
+                pause(1000);
+            }
         }
     }
 
@@ -309,20 +345,12 @@ namespace CodexUsageOverlay
                 {
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
-                    var wait = Stopwatch.StartNew();
-                    do
+                    using (Process desktop = Desktop.WaitForWindow(Desktop.Running, Thread.Sleep))
                     {
-                        using (Process desktop = Desktop.Running())
-                        {
-                            if (desktop != null)
-                            {
-                                using (var monitor = new Hover(desktop, () => Cursor.Position,
-                                    rect => Screen.FromRectangle(rect).WorkingArea)) Application.Run(monitor);
-                                return;
-                            }
-                        }
-                        Thread.Sleep(750);
-                    } while (wait.Elapsed.TotalSeconds < 65);
+                        if (desktop == null) return;
+                        using (var monitor = new Hover(desktop, () => Cursor.Position,
+                            rect => Screen.FromRectangle(rect).WorkingArea)) Application.Run(monitor);
+                    }
                 }
                 catch (Exception e) { Report(e); }
                 finally { single.ReleaseMutex(); }

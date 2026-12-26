@@ -65,8 +65,11 @@ for ($attempt=0; $attempt -lt 20; $attempt++) {
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination $dir -Force
 if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $binary).Hash) { throw '文件校验失败。' }
 $job = $folder.RegisterTaskDefinition($task, $definition, 6, $sid, $null, 3, $null)
-$running = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue |
-    Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like ($package.InstallLocation + '\*') }
+# The desktop may be running in the tray. Exclude the bundled resources\codex.exe CLI.
+$sessionId = (Get-Process -Id $PID).SessionId
+$running = Get-Process -Name ChatGPT,Codex,ChatGPT-Desktop -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $sessionId -and $_.Path -like ($package.InstallLocation + '\*') -and
+        $_.Path -notlike '*\resources\codex.exe' }
 if ($running -and $job.State -ne 4) { $null = $job.Run($null) }
 Write-Output "Installed $exe"
 Write-Output "Trigger $application, enabled=$($job.Enabled)"

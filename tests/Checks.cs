@@ -511,9 +511,57 @@ namespace CodexUsageOverlay
             return false;
         }
 
-        private static void LiveWindow()
+        private static void Startup()
         {
-            using (Process app = Desktop.Running())
+            Assert(Desktop.IsDesktopPath(@"C:\Package\app\Codex.exe") &&
+                !Desktop.IsDesktopPath(@"C:\Package\app\Resources\codex.exe"), "desktop vs bundled CLI");
+            using (var host = Process.GetCurrentProcess())
+            {
+                // Simulate the observed 145 s startup gap and much longer tray sessions.
+                foreach (int delay in new [] { 0, 65000, 66000, 145000, 86400000 })
+                {
+                    int elapsed = 0;
+                    Process result = Desktop.WaitForWindow(delegate(out bool running) {
+                        running = true;
+                        return elapsed >= delay ? host : null;
+                    }, ms => { if (ms <= 0) throw new Exception("Busy loop"); elapsed += ms; });
+                    Assert(result == host && elapsed >= delay && elapsed < delay + 2000,
+                        "attach after " + delay + " ms, including immediate launch");
+                }
+            }
+            foreach (int exit in new [] { 0, 2000, 145000 })
+            {
+                int elapsed = 0;
+                Process result = Desktop.WaitForWindow(delegate(out bool running) {
+                    if (elapsed > exit + 2000) throw new Exception("Waiting after desktop exit");
+                    running = elapsed < exit;
+                    return null;
+                }, ms => elapsed += ms);
+                Assert(result == null && elapsed < exit + 2000, "stop when desktop exits without a window");
+            }
+        }
+
+        private static Process DelayedWindow()
+        {
+            // Hide only the handle returned to this test, never the user's actual window.
+            var clock = Stopwatch.StartNew();
+            int polls = 0;
+            Process app = Desktop.WaitForWindow(delegate(out bool running) {
+                if (clock.Elapsed.TotalSeconds > 90) throw new Exception("No visible desktop after test delay");
+                bool hidden = clock.Elapsed.TotalSeconds < 70;
+                if (hidden) polls++;
+                return Desktop.FindWindow(p => hidden ? IntPtr.Zero : p.MainWindowHandle, out running);
+            }, Thread.Sleep);
+            Assert(app != null && polls > 0 && clock.Elapsed.TotalSeconds >= 70, "real desktop after 70 s hidden");
+            Console.WriteLine("Attached after {0} ms, {1} background checks, desktop PID={2}",
+                clock.ElapsedMilliseconds, polls, app.Id);
+            return app;
+        }
+
+        private static void LiveWindow(bool delayed)
+        {
+            bool running;
+            using (Process app = delayed ? DelayedWindow() : Desktop.Running(out running))
             {
                 Assert(app != null, "desktop package");
                 var h = app.MainWindowHandle;
@@ -605,6 +653,7 @@ namespace CodexUsageOverlay
             if (Array.IndexOf(args, "--short-child") >= 0) { Thread.Sleep(200); return 0; }
             try
             {
+                Startup();
                 Logs();
                 Receipts();
                 Speed();
@@ -625,7 +674,11 @@ namespace CodexUsageOverlay
                     Assert(warm.Errors == 0 && warm.All-warm.Today == render.All-render.Today, "warm and cold historical sums");
                 }
                 Layout(render);
-                if (Array.IndexOf(args, "--live-window") >= 0) { LiveWindow(); ExitCheck(); }
+                if (Array.IndexOf(args, "--live-window") >= 0)
+                {
+                    LiveWindow(Array.IndexOf(args, "--delayed-window") >= 0);
+                    ExitCheck();
+                }
                 Console.WriteLine("PASS: {0} assertions", passed);
                 return 0;
             }
